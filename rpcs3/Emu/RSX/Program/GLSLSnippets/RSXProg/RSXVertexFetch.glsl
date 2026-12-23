@@ -72,7 +72,26 @@ float sext(const in int bits)
 	return (bits < 0x8000) ? float(bits) : float(bits - 65536); 
 }
 
+#ifdef _VK_SSBO_VERTEX_FETCH
+uint _fetch_vertex_byte(const in bool is_volatile, const in int byte_idx)
+{
+	const uint u_idx = uint(byte_idx);
+	uint word;
+	if (is_volatile)
+	{
+		word = volatile_input_stream[u_idx >> 2u];
+	}
+	else
+	{
+		word = persistent_input_stream[u_idx >> 2u];
+	}
+	return (word >> ((u_idx & 3u) * 8u)) & 0xFFu;
+}
+
+vec4 fetch_attribute(const in attribute_desc desc, const in int vertex_id)
+#else
 vec4 fetch_attribute(const in attribute_desc desc, const in int vertex_id, usamplerBuffer input_stream)
+#endif
 {
 	const int elem_size_table[] = { 0, 2, 4, 2, 1, 2, 4, 1 };
 	const float scaling_table[] = { 1., 32767.5, 1., 1., 255., 1., 32767., 1. };
@@ -85,6 +104,21 @@ vec4 fetch_attribute(const in attribute_desc desc, const in int vertex_id, usamp
 
 	for (n = 0; n < desc.attribute_size; n++)
 	{
+#ifdef _VK_SSBO_VERTEX_FETCH
+		tmp.x = _fetch_vertex_byte(desc.is_volatile, i++);
+		if (elem_size == 2)
+		{
+			tmp.y = _fetch_vertex_byte(desc.is_volatile, i++);
+			tmp.x = gen_bits(tmp.x, tmp.y, desc.swap_bytes);
+		}
+		else if (elem_size == 4)
+		{
+			tmp.y = _fetch_vertex_byte(desc.is_volatile, i++);
+			tmp.z = _fetch_vertex_byte(desc.is_volatile, i++);
+			tmp.w = _fetch_vertex_byte(desc.is_volatile, i++);
+			tmp.x = gen_bits(tmp.x, tmp.y, tmp.z, tmp.w, desc.swap_bytes);
+		}
+#else
 		tmp.x = texelFetch(input_stream, i++).x;
 		if (elem_size == 2)
 		{
@@ -98,6 +132,7 @@ vec4 fetch_attribute(const in attribute_desc desc, const in int vertex_id, usamp
 			tmp.w = texelFetch(input_stream, i++).x;
 			tmp.x = gen_bits(tmp.x, tmp.y, tmp.z, tmp.w, desc.swap_bytes);
 		}
+#endif
 
 		mov(result, n, tmp.x);
 	}
@@ -202,6 +237,9 @@ vec4 read_location(const in int location)
 		vertex_id = (_gl_VertexID - int(vertex_base_index)) / int(desc.frequency); 
 	}
 
+#ifdef _VK_SSBO_VERTEX_FETCH
+	return fetch_attribute(desc, vertex_id);
+#else
 	if (desc.is_volatile)
 	{
 		return fetch_attribute(desc, vertex_id, volatile_input_stream);
@@ -210,6 +248,7 @@ vec4 read_location(const in int location)
 	{
 		return fetch_attribute(desc, vertex_id, persistent_input_stream);
 	}
+#endif
 }
 
 )"
