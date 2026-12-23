@@ -143,12 +143,16 @@ vec4 read_location_spec(const in int location, const in uint spec, const in uvec
 		vertex_id = (_gl_VertexID - int(vertex_base_index)) / int(desc.frequency);
 	}
 
+#ifdef _VK_SSBO_VERTEX_FETCH
+	return fetch_attribute(desc, vertex_id);
+#else
 	if (desc.is_volatile)
 	{
 		return fetch_attribute(desc, vertex_id, volatile_input_stream);
 	}
 
 	return fetch_attribute(desc, vertex_id, persistent_input_stream);
+#endif
 }
 
 )";
@@ -338,18 +342,41 @@ void VKVertexDecompilerThread::insertInputs(std::stringstream& OS, const std::ve
 	};
 
 	u32 location = vk_prog->binding_table.vertex_buffers_location;
-	for (const auto& stream : input_streams)
+	if (vk::use_ssbo_vertex_fetch())
 	{
-		OS << "layout(set=0, binding=" << location << ") uniform usamplerBuffer " << stream << ";\n";
-
-		this->inputs.push_back(vk::glsl::program_input
+		OS << "#define _VK_SSBO_VERTEX_FETCH\n";
+		for (const auto& stream : input_streams)
 		{
-			.domain = glsl::glsl_vertex_program,
-			.type = vk::glsl::input_type_texel_buffer,
-			.set = vk::glsl::binding_set_index_vertex,
-			.location = location++,
-			.name = stream
-		});
+			OS << "layout(std430, set=0, binding=" << location << ") readonly restrict buffer " << stream << "_block\n"
+			   << "{\n"
+			   << "\tuint " << stream << "[];\n"
+			   << "};\n";
+
+			this->inputs.push_back(vk::glsl::program_input
+			{
+				.domain = glsl::glsl_vertex_program,
+				.type = vk::glsl::input_type_storage_buffer,
+				.set = vk::glsl::binding_set_index_vertex,
+				.location = location++,
+				.name = stream
+			});
+		}
+	}
+	else
+	{
+		for (const auto& stream : input_streams)
+		{
+			OS << "layout(set=0, binding=" << location << ") uniform usamplerBuffer " << stream << ";\n";
+
+			this->inputs.push_back(vk::glsl::program_input
+			{
+				.domain = glsl::glsl_vertex_program,
+				.type = vk::glsl::input_type_texel_buffer,
+				.set = vk::glsl::binding_set_index_vertex,
+				.location = location++,
+				.name = stream
+			});
+		}
 	}
 
 	if (!m_vspec)

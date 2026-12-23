@@ -1660,6 +1660,11 @@ void VKGSRender::emit_geometry(u32 sub_index)
 		return;
 	}
 
+	const VkBuffer prev_pers_ssbo_buf = m_persistent_attribute_ssbo.buffer;
+	const VkDeviceSize prev_pers_ssbo_off = m_persistent_attribute_ssbo.offset;
+	const VkBuffer prev_vol_ssbo_buf = m_volatile_attribute_ssbo.buffer;
+	const VkDeviceSize prev_vol_ssbo_off = m_volatile_attribute_ssbo.offset;
+
 	// Programs data is dependent on vertex state
 	auto upload_info = upload_vertex_data();
 	if (!upload_info.vertex_draw_count)
@@ -1717,8 +1722,6 @@ void VKGSRender::emit_geometry(u32 sub_index)
 		m_current_command_buffer->flags |= (vk::command_buffer::cb_has_occlusion_task | vk::command_buffer::cb_has_open_query);
 	}
 
-	VkDescriptorBufferViewEx persistent_buffer = m_persistent_attribute_storage ? *m_persistent_attribute_storage : *null_buffer_view;
-	VkDescriptorBufferViewEx volatile_buffer = m_volatile_attribute_storage ? *m_volatile_attribute_storage : *null_buffer_view;
 	bool update_descriptors = false;
 
 	if (m_current_draw.subdraw_id == 0)
@@ -1729,14 +1732,35 @@ void VKGSRender::emit_geometry(u32 sub_index)
 		const u64 alloc_size = REGS(m_ctx)->current_draw_clause.pass_count() * 168;
 		m_vertex_layout_dynamic_offset = m_vertex_layout_ring_info.alloc<8>(alloc_size);
 	}
+	else if (vk::use_ssbo_vertex_fetch() &&
+		(m_persistent_attribute_ssbo.buffer != prev_pers_ssbo_buf ||
+		 m_persistent_attribute_ssbo.offset != prev_pers_ssbo_off ||
+		 m_volatile_attribute_ssbo.buffer != prev_vol_ssbo_buf ||
+		 m_volatile_attribute_ssbo.offset != prev_vol_ssbo_off))
+	{
+		update_descriptors = true;
+	}
 
 	// Update vertex fetch parameters
 	update_vertex_env(sub_index, upload_info);
 
 	if (update_descriptors)
 	{
-		m_program->bind_uniform(persistent_buffer, vk::glsl::binding_set_index_vertex, m_vs_binding_table->vertex_buffers_location);
-		m_program->bind_uniform(volatile_buffer, vk::glsl::binding_set_index_vertex, m_vs_binding_table->vertex_buffers_location + 1);
+		if (vk::use_ssbo_vertex_fetch())
+		{
+			const VkDescriptorBufferInfoEx fallback = { *null_buffer, 0, 32 };
+			const VkDescriptorBufferInfoEx persistent_ssbo = m_persistent_attribute_ssbo.buffer ? m_persistent_attribute_ssbo : fallback;
+			const VkDescriptorBufferInfoEx volatile_ssbo = m_volatile_attribute_ssbo.buffer ? m_volatile_attribute_ssbo : fallback;
+			m_program->bind_uniform(persistent_ssbo, vk::glsl::binding_set_index_vertex, m_vs_binding_table->vertex_buffers_location);
+			m_program->bind_uniform(volatile_ssbo, vk::glsl::binding_set_index_vertex, m_vs_binding_table->vertex_buffers_location + 1);
+		}
+		else
+		{
+			VkDescriptorBufferViewEx persistent_buffer = m_persistent_attribute_storage ? *m_persistent_attribute_storage : *null_buffer_view;
+			VkDescriptorBufferViewEx volatile_buffer = m_volatile_attribute_storage ? *m_volatile_attribute_storage : *null_buffer_view;
+			m_program->bind_uniform(persistent_buffer, vk::glsl::binding_set_index_vertex, m_vs_binding_table->vertex_buffers_location);
+			m_program->bind_uniform(volatile_buffer, vk::glsl::binding_set_index_vertex, m_vs_binding_table->vertex_buffers_location + 1);
+		}
 	}
 
 	bool reload_state = (!m_current_draw.subdraw_id++);

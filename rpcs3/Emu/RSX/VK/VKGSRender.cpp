@@ -60,6 +60,12 @@ namespace vk
 {
 	VkCompareOp get_compare_func(rsx::comparison_function op, bool reverse_direction = false);
 
+	bool use_ssbo_vertex_fetch()
+	{
+		const auto* dev = vk::get_current_renderer();
+		return dev && dev->gpu().get_limits().maxTexelBufferElements < 0x800000u;
+	}
+
 	void on_device_lost()
 	{
 		// Raise backend intr to replace the renderer
@@ -600,9 +606,14 @@ VKGSRender::VKGSRender(rsx::context* ctx, rsx::display_output* output) noexcept 
 	// attribute ring through vertex input bindings, so only then does the ring need that usage.
 	const bool vspec_on = vk::vspec::activate(g_cfg.video.vk.vertex_fetch_specialization.get(), *m_device,
 		vk::get_heap_compatible_buffer_types());
-	const VkBufferUsageFlags attrib_ring_usage = vspec_on
-		? (VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT)
+	const bool ssbo_vertex_fetch = vk::use_ssbo_vertex_fetch();
+	VkBufferUsageFlags attrib_ring_usage = ssbo_vertex_fetch
+		? VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
 		: VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT;
+	if (vspec_on)
+	{
+		attrib_ring_usage |= VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+	}
 
 	// VRAM allocation
 	// This first set is bound persistently, so grow notifications are enabled.
@@ -669,7 +680,16 @@ VKGSRender::VKGSRender(rsx::context* ctx, rsx::display_output* output) noexcept 
 	m_fragment_constants_buffer_info = { *m_fragment_constants_ring_info.heap, 0, VK_WHOLE_SIZE };
 
 	const auto& limits = m_device->gpu().get_limits();
-	m_texbuffer_view_size = std::min(limits.maxTexelBufferElements, VK_ATTRIB_RING_BUFFER_SIZE_M * 0x100000u);
+	if (ssbo_vertex_fetch)
+	{
+		m_texbuffer_view_size = std::min(limits.maxStorageBufferRange, VK_ATTRIB_RING_BUFFER_SIZE_M * 0x100000u) & ~3u;
+		rsx_log.notice("VK: maxTexelBufferElements=%u (< 8 MiB); using SSBO fallback for vertex attribute fetch (window=%u KB)",
+			limits.maxTexelBufferElements, m_texbuffer_view_size / 1024);
+	}
+	else
+	{
+		m_texbuffer_view_size = std::min(limits.maxTexelBufferElements, VK_ATTRIB_RING_BUFFER_SIZE_M * 0x100000u);
+	}
 
 	// Initialize bulk allocators
 	// Vertex env entries are 96 bytes, but the shader indexes them from the start of a UBO window
@@ -708,7 +728,7 @@ VKGSRender::VKGSRender(rsx::context* ctx, rsx::display_output* output) noexcept 
 	}
 
 	const auto& memory_map = m_device->get_memory_mapping();
-	null_buffer = std::make_unique<vk::buffer>(*m_device, 32, memory_map.device_local, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT, 0, VMM_ALLOCATION_POOL_UNDEFINED);
+	null_buffer = std::make_unique<vk::buffer>(*m_device, 32, memory_map.device_local, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0, VMM_ALLOCATION_POOL_UNDEFINED);
 	null_buffer_view = std::make_unique<vk::buffer_view>(*m_device, null_buffer->value, VK_FORMAT_R8_UINT, 0, 32);
 
 	// Fence poll completion markers, see arm_completion_marker. Read once per renderer, so each boot
@@ -799,6 +819,11 @@ VKGSRender::VKGSRender(rsx::context* ctx, rsx::display_output* output) noexcept 
 		shader_cache_version += "-nofbl";
 	}
 #endif
+
+	if (ssbo_vertex_fetch)
+	{
+		shader_cache_version += "-vssbo";
+	}
 
 	m_shaders_cache = std::make_unique<vk::shader_cache>(*m_prog_buffer, "vulkan", shader_cache_version);
 
@@ -3312,13 +3337,29 @@ void VKGSRender::update_vertex_env(u32 id, const vk::vertex_upload_info& vertex_
 					const u32 x = static_cast<u32>(attrib_local[i * 2]);
 					const u32 y = static_cast<u32>(attrib_local[i * 2 + 1]);
 					const bool is_volatile = (y >> 30) & 1;
-					const auto& view = is_volatile ? m_volatile_attribute_storage : m_persistent_attribute_storage;
-					if (!view || !vk::vspec::native_capable(x, y, view->info.offset))
+					VkDeviceSize view_offset = 0;
+					bool has_view = false;
+					if (vk::use_ssbo_vertex_fetch())
+					{
+						const auto& ssbo = is_volatile ? m_volatile_attribute_ssbo : m_persistent_attribute_ssbo;
+						has_view = (ssbo.buffer != VK_NULL_HANDLE);
+						view_offset = ssbo.offset;
+					}
+					else
+					{
+						const auto& view = is_volatile ? m_volatile_attribute_storage : m_persistent_attribute_storage;
+						has_view = static_cast<bool>(view);
+						if (has_view)
+						{
+							view_offset = view->info.offset;
+						}
+					}
+					if (!has_view || !vk::vspec::native_capable(x, y, view_offset))
 					{
 						continue;
 					}
 
-					m_vin_offsets[i] = view->info.offset + (y & 0x1FFFFFFF);
+					m_vin_offsets[i] = view_offset + (y & 0x1FFFFFFF);
 					m_vin_native_mask |= (1u << i);
 				}
 

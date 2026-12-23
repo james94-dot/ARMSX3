@@ -355,6 +355,18 @@ vk::vertex_upload_info VKGSRender::upload_vertex_data()
 			vk::get_resource_manager()->dispose(m_volatile_attribute_storage);
 		}
 
+		if (m_persistent_attribute_ssbo.buffer &&
+			m_persistent_attribute_ssbo.buffer != m_attrib_ring_info.heap->value)
+		{
+			m_persistent_attribute_ssbo = {};
+		}
+
+		if (m_volatile_attribute_ssbo.buffer &&
+			m_volatile_attribute_ssbo.buffer != m_attrib_ring_info.heap->value)
+		{
+			m_volatile_attribute_ssbo = {};
+		}
+
 		m_vertex_env_buffer_info = { *m_vertex_env_ring_info.heap, 0, VK_WHOLE_SIZE };
 		m_vertex_constants_buffer_info = { *m_transform_constants_ring_info.heap, 0, VK_WHOLE_SIZE };
 		m_fragment_env_buffer_info = { *m_fragment_env_ring_info.heap, 0, VK_WHOLE_SIZE };
@@ -366,36 +378,93 @@ vk::vertex_upload_info VKGSRender::upload_vertex_data()
 		vk::clear_status_interrupt(vk::heap_changed);
 	}
 
-	if (persistent_range_base != umax)
+	if (vk::use_ssbo_vertex_fetch())
 	{
-		if (!m_persistent_attribute_storage || !m_persistent_attribute_storage->in_range(persistent_range_base, required.first, persistent_range_base))
+		const auto ssbo_in_range = [](const VkDescriptorBufferInfoEx& info, VkBuffer buf, u32 offset, usz size, u32& out_rel) -> bool
 		{
-			if (m_texbuffer_view_size < required.first) [[unlikely]]
+			if (info.buffer != buf || offset < info.offset)
 			{
-				throw_vertex_view_limit(required.first, m_texbuffer_view_size);
+				return false;
 			}
-			vk::get_resource_manager()->dispose(m_persistent_attribute_storage);
 
-			//View 64M blocks at a time (different drivers will only allow a fixed viewable heap size, 64M should be safe)
-			const usz view_size = (persistent_range_base + m_texbuffer_view_size) > m_attrib_ring_info.size() ? m_attrib_ring_info.size() - persistent_range_base : m_texbuffer_view_size;
-			m_persistent_attribute_storage = std::make_unique<vk::buffer_view>(*m_device, m_attrib_ring_info.heap->value, VK_FORMAT_R8_UINT, persistent_range_base, view_size);
-			persistent_range_base = 0;
+			const u64 rel = offset - info.offset;
+			const u64 aligned_end = (rel + size + 3u) & ~u64{3};
+			if (aligned_end > info.range)
+			{
+				return false;
+			}
+
+			out_rel = static_cast<u32>(rel);
+			return true;
+		};
+
+		if (persistent_range_base != umax)
+		{
+			if (!ssbo_in_range(m_persistent_attribute_ssbo, m_attrib_ring_info.heap->value, persistent_range_base, required.first, persistent_range_base))
+			{
+				if (m_texbuffer_view_size < ((required.first + 3u) & ~usz{3})) [[unlikely]]
+				{
+					throw_vertex_view_limit(required.first, m_texbuffer_view_size);
+				}
+
+				const usz view_size = (persistent_range_base + m_texbuffer_view_size) > m_attrib_ring_info.size()
+					? (m_attrib_ring_info.size() - persistent_range_base)
+					: m_texbuffer_view_size;
+				m_persistent_attribute_ssbo = { *m_attrib_ring_info.heap, persistent_range_base, view_size & ~usz{3} };
+				persistent_range_base = 0;
+			}
+		}
+
+		if (volatile_range_base != umax)
+		{
+			if (!ssbo_in_range(m_volatile_attribute_ssbo, m_attrib_ring_info.heap->value, volatile_range_base, required.second, volatile_range_base))
+			{
+				if (m_texbuffer_view_size < ((required.second + 3u) & ~usz{3})) [[unlikely]]
+				{
+					throw_vertex_view_limit(required.second, m_texbuffer_view_size);
+				}
+
+				const usz view_size = (volatile_range_base + m_texbuffer_view_size) > m_attrib_ring_info.size()
+					? (m_attrib_ring_info.size() - volatile_range_base)
+					: m_texbuffer_view_size;
+				m_volatile_attribute_ssbo = { *m_attrib_ring_info.heap, volatile_range_base, view_size & ~usz{3} };
+				volatile_range_base = 0;
+			}
 		}
 	}
-
-	if (volatile_range_base != umax)
+	else
 	{
-		if (!m_volatile_attribute_storage || !m_volatile_attribute_storage->in_range(volatile_range_base, required.second, volatile_range_base))
+		if (persistent_range_base != umax)
 		{
-			if (m_texbuffer_view_size < required.second) [[unlikely]]
+			if (!m_persistent_attribute_storage || !m_persistent_attribute_storage->in_range(persistent_range_base, required.first, persistent_range_base))
 			{
-				throw_vertex_view_limit(required.second, m_texbuffer_view_size);
-			}
-			vk::get_resource_manager()->dispose(m_volatile_attribute_storage);
+				if (m_texbuffer_view_size < required.first) [[unlikely]]
+				{
+					throw_vertex_view_limit(required.first, m_texbuffer_view_size);
+				}
+				vk::get_resource_manager()->dispose(m_persistent_attribute_storage);
 
-			const usz view_size = (volatile_range_base + m_texbuffer_view_size) > m_attrib_ring_info.size() ? m_attrib_ring_info.size() - volatile_range_base : m_texbuffer_view_size;
-			m_volatile_attribute_storage = std::make_unique<vk::buffer_view>(*m_device, m_attrib_ring_info.heap->value, VK_FORMAT_R8_UINT, volatile_range_base, view_size);
-			volatile_range_base = 0;
+				//View 64M blocks at a time (different drivers will only allow a fixed viewable heap size, 64M should be safe)
+				const usz view_size = (persistent_range_base + m_texbuffer_view_size) > m_attrib_ring_info.size() ? m_attrib_ring_info.size() - persistent_range_base : m_texbuffer_view_size;
+				m_persistent_attribute_storage = std::make_unique<vk::buffer_view>(*m_device, m_attrib_ring_info.heap->value, VK_FORMAT_R8_UINT, persistent_range_base, view_size);
+				persistent_range_base = 0;
+			}
+		}
+
+		if (volatile_range_base != umax)
+		{
+			if (!m_volatile_attribute_storage || !m_volatile_attribute_storage->in_range(volatile_range_base, required.second, volatile_range_base))
+			{
+				if (m_texbuffer_view_size < required.second) [[unlikely]]
+				{
+					throw_vertex_view_limit(required.second, m_texbuffer_view_size);
+				}
+				vk::get_resource_manager()->dispose(m_volatile_attribute_storage);
+
+				const usz view_size = (volatile_range_base + m_texbuffer_view_size) > m_attrib_ring_info.size() ? m_attrib_ring_info.size() - volatile_range_base : m_texbuffer_view_size;
+				m_volatile_attribute_storage = std::make_unique<vk::buffer_view>(*m_device, m_attrib_ring_info.heap->value, VK_FORMAT_R8_UINT, volatile_range_base, view_size);
+				volatile_range_base = 0;
+			}
 		}
 	}
 
